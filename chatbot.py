@@ -134,17 +134,29 @@ class RulebookChatbot:
         )
         return col
 
-    def retrieve(self, question: str) -> list[tuple[int, str]]:
+    def reset_chat(self) -> None:
+        self.chat = self.client.chats.create(
+            model=CHAT_MODEL,
+            config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
+        )
+
+    def retrieve_docs(self, question: str) -> list[dict]:
         q_vec = self._embed([question], task_type="RETRIEVAL_QUERY")[0]
         n = min(self.top_k, self.collection.count())
         res = self.collection.query(query_embeddings=[q_vec], n_results=n)
-        docs = res["documents"][0]
-        metas = res["metadatas"][0]
-        return [(int(m["page"]), d) for d, m in zip(docs, metas)]
+        return [
+            {"id": doc_id, "page": int(meta["page"]), "text": doc}
+            for doc_id, doc, meta in zip(res["ids"][0], res["documents"][0], res["metadatas"][0])
+        ]
 
-    def ask(self, question: str) -> tuple[str, list[int]]:
-        hits = self.retrieve(question)
-        context = "\n\n".join(f"[Page {page}]\n{doc}" for page, doc in hits)
+    def retrieve(self, question: str) -> list[tuple[int, str]]:
+        return [(d["page"], d["text"]) for d in self.retrieve_docs(question)]
+
+    def ask_with_docs(self, question: str, reset: bool = False) -> tuple[str, list[dict]]:
+        if reset:
+            self.reset_chat()
+        hits = self.retrieve_docs(question)
+        context = "\n\n".join(f"[Page {d['page']}]\n{d['text']}" for d in hits)
         prompt = f"Rulebook excerpts:\n{context}\n\nQuestion: {question}"
         resp = None
         for attempt in range(3):
@@ -165,8 +177,11 @@ class RulebookChatbot:
                         config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
                     )
                     resp = self.chat.send_message(prompt)
-        pages = sorted({page for page, _ in hits})
-        return (resp.text or "").strip(), pages
+        return (resp.text or "").strip(), hits
+
+    def ask(self, question: str) -> tuple[str, list[int]]:
+        answer, hits = self.ask_with_docs(question)
+        return answer, sorted({d["page"] for d in hits})
 
 
 def default_pdf(base_dir: Path) -> Path:
@@ -177,13 +192,21 @@ def default_pdf(base_dir: Path) -> Path:
 
 
 def main() -> None:
+    from evaluate import display_results, evaluate_question, run_evaluation
+
     parser = argparse.ArgumentParser(description="Chat with a PDF rulebook using RAG.")
     parser.add_argument("pdf", nargs="?", type=Path, help="Path to rulebook PDF (defaults to first *.pdf in folder)")
+    parser.add_argument("--eval", action="store_true", help="Run benchmark RAG evaluation suite and exit")
     args = parser.parse_args()
 
     pdf_path = args.pdf or default_pdf(Path(__file__).resolve().parent)
+    if args.eval:
+        run_evaluation(pdf_path)
+        return
+
     bot = RulebookChatbot(pdf_path)
     print(f"Ready! Loaded '{pdf_path.name}' ({bot.collection.count()} chunks). Type 'exit' to quit.")
+    eval_results: list[dict] = []
 
     while True:
         try:
@@ -196,9 +219,28 @@ def main() -> None:
         if q.lower() in {"exit", "quit"}:
             print("Bye!")
             break
-        answer, pages = bot.ask(q)
+        t0 = time.perf_counter()
+        answer, docs = bot.ask_with_docs(q)
+        delay = round(time.perf_counter() - t0, 3)
+        pages = sorted({d["page"] for d in docs})
+        ev = evaluate_question(
+            question=q,
+            retrieved_docs=docs,
+            answer=answer,
+            relevant_doc_ids=None,
+            delay=delay,
+            genai_client=bot.client,
+        )
+        eval_results.append(ev)
         print(f"\nBot: {answer}")
         print(f"[Retrieved pages: {', '.join(map(str, pages))}]")
+        print(
+            f"[0/1 -> Answered: {ev['answered']} | HitRate: {ev['hit_rate_at_k']} | "
+            f"Grounded: {ev['groundedness']} | Refusal: {ev['refusal']} | Delay: {delay}s]"
+        )
+
+    if eval_results:
+        display_results(eval_results)
 
 
 if __name__ == "__main__":
