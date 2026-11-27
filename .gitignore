@@ -1,0 +1,5 @@
+.chroma_rulebook/
+__pycache__/
+*.py[cod]
+.env
+.DS_Store
